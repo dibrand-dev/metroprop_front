@@ -100,6 +100,7 @@ export default function Results() {
   });
 
   const locationQuery = activeSearchParams.get('q')?.trim() ?? '';
+  const polygonParam = activeSearchParams.get('polygon')?.trim() ?? '';
 
   const initialBoundsFromUrl = useMemo(() => {
     const northEastLat = parseFloat(activeSearchParams.get('northEastLat') ?? '');
@@ -133,7 +134,9 @@ export default function Results() {
   const displayTotal = stableTotalRef.current;
   const totalPages = Math.ceil(displayTotal / limit);
   const stableMapDataRef = useRef<{ key: string; items: MapDataItem[] }>({ key: '', items: [] });
-  if (!isLoading && data?.mapData && stableMapDataRef.current.key !== filterKey) {
+  if (!hasFilters) {
+    stableMapDataRef.current = { key: '', items: [] };
+  } else if (!isLoading && data?.mapData && stableMapDataRef.current.key !== filterKey) {
     stableMapDataRef.current = { key: filterKey, items: data.mapData };
   }
   const mapData = stableMapDataRef.current.items;
@@ -203,7 +206,7 @@ export default function Results() {
         {/* Map View - Always visible on desktop (unless grid layout), toggle on mobile */}
         <div className={`map-view ${viewMode === 'map' ? 'active' : ''} ${layoutMode === 'grid' ? 'hidden-grid' : ''}`}>
           <div className="map-container">
-            <ResultsMap properties={properties} mapData={mapData} initialLocationQuery={locationQuery} initialBounds={initialBoundsFromUrl} />
+            <ResultsMap properties={properties} mapData={mapData} initialLocationQuery={locationQuery} initialBounds={initialBoundsFromUrl} polygonParam={polygonParam} />
           </div>
         </div>
 

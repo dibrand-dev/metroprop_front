@@ -273,16 +273,20 @@ function parseUrlToState(sp: { get: (k: string) => string | null }): ParsedFilte
     },
   };
 
+  const age = get('age');
   const ageMin = sp.get('age_min');
   const ageMax = sp.get('age_max');
-  let antiguedad = '';
-  if (ageMin !== null) {
-    if (ageMin === '0' && ageMax === '0') antiguedad = 'estrenar';
+  let antiguedad = age;
+  if (!antiguedad && ageMin !== null) {
+    if (ageMin === '0' && ageMax === '0') antiguedad = '0';
     else if (ageMin === '1') antiguedad = '1-5';
     else if (ageMin === '5') antiguedad = '5-10';
     else if (ageMin === '10') antiguedad = '10-20';
     else if (ageMin === '20') antiguedad = '20+';
   }
+
+  const inmobiliaria = get('inmobiliaria') === '1';
+  const duenoDirecto = get('direct_owner') === '1';
 
   const orientation: Record<string, boolean> = {};
   const orientationParam = get('orientation');
@@ -293,14 +297,17 @@ function parseUrlToState(sp: { get: (k: string) => string | null }): ParsedFilte
     });
   }
 
-  const tags = get('tags')
-    .split(',')
-    .map((id) => Number(id.trim()))
-    .filter((id) => !Number.isNaN(id));
+  const tagsParam = get('tags');
+  const tags = tagsParam
+    ? tagsParam
+        .split(',')
+        .map((id) => Number(id.trim()))
+        .filter((id) => !Number.isNaN(id) && id > 0)
+    : [];
 
   return {
     operacion, selectedTypes, rooms,
-    masFiltros: { ...EMPTY_MAS_FILTROS, antiguedad, orientation, tags, subtipos },
+    masFiltros: { ...EMPTY_MAS_FILTROS, inmobiliaria, duenoDirecto, antiguedad, orientation, tags, subtipos },
     precio, searchText: get('q'),
   };
 }
@@ -750,8 +757,11 @@ export default function FilterBar({ setViewMode, viewMode, mapData = [], propert
 
   const currentFilters = useMemo(() => {
     const params = buildFilterParams(operacion, selectedTypes, rooms, masFiltros, precio, searchText);
-    const locationId = searchParams.get('location_id');
-    if (locationId) params.set('location_id', locationId);
+    const preservedKeys = ['location_id', 'polygon', 'northEastLat', 'northEastLng', 'southWestLat', 'southWestLng'];
+    preservedKeys.forEach((key) => {
+      const val = searchParams.get(key);
+      if (val) params.set(key, val);
+    });
     return JSON.stringify(Object.fromEntries(params.entries()));
   }, [operacion, selectedTypes, rooms, masFiltros, precio, searchText, searchParams]);
 
@@ -785,15 +795,30 @@ export default function FilterBar({ setViewMode, viewMode, mapData = [], propert
   const precioPopoverRef = useRef<HTMLDivElement>(null);
   const precioTriggerRef = useRef<HTMLButtonElement>(null);
 
-  // ── Initialise applied state from URL params (supports browser back/forward)
+  // ── Initialise applied state from URL params (supports browser back/forward & map actions)
   useEffect(() => {
-    const parsed = parseUrlToState(searchParams);
-    setOperacion(parsed.operacion);
-    setSelectedTypes(parsed.selectedTypes);
-    setRooms(parsed.rooms);
-    setMasFiltros(parsed.masFiltros);
-    setPrecio(parsed.precio);
-    setSearchText(parsed.searchText);
+    const syncFromParams = (sp: { get: (k: string) => string | null }) => {
+      const parsed = parseUrlToState(sp);
+      setOperacion(parsed.operacion);
+      setSelectedTypes(parsed.selectedTypes);
+      setRooms(parsed.rooms);
+      setMasFiltros(parsed.masFiltros);
+      setPrecio(parsed.precio);
+      setSearchText(parsed.searchText);
+    };
+
+    syncFromParams(searchParams);
+
+    const handleFiltersChanged = (event: Event) => {
+      const detail = (event as CustomEvent<{ search?: string }>).detail;
+      const nextSearch = typeof detail?.search === 'string' ? detail.search : window.location.search.slice(1);
+      syncFromParams(new URLSearchParams(nextSearch));
+    };
+
+    window.addEventListener('results:filters-changed', handleFiltersChanged as EventListener);
+    return () => {
+      window.removeEventListener('results:filters-changed', handleFiltersChanged as EventListener);
+    };
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [searchParams]);
 
@@ -808,6 +833,7 @@ export default function FilterBar({ setViewMode, viewMode, mapData = [], propert
     newSearchText: string,
     locationId?: number,
     resetLocationId?: boolean,
+    clearSpatialFilters = false,
   ) => {
     // Read from window.location so we always get the current URL, not the stale
     // React searchParams which only updates after a re-render.
@@ -837,13 +863,13 @@ export default function FilterBar({ setViewMode, viewMode, mapData = [], propert
       'direct_owner',
       'inmobiliaria',
       'q',
-      'northEastLat',
-      'northEastLng',
-      'southWestLat',
-      'southWestLng',
-      'polygon',
     ];
     managedFilterKeys.forEach((key) => params.delete(key));
+    if (clearSpatialFilters) {
+      ['northEastLat', 'northEastLng', 'southWestLat', 'southWestLng', 'polygon'].forEach((key) =>
+        params.delete(key)
+      );
+    }
     // Overwrite with the freshly built filter params.
     buildFilterParams(newOperacion, newSelectedTypes, newRooms, newMasFiltros, newPrecio, newSearchText)
       .forEach((v, k) => params.set(k, v));
@@ -931,6 +957,10 @@ export default function FilterBar({ setViewMode, viewMode, mapData = [], propert
   // ── Filtros handlers
   const handleOpenFiltros = () => {
     if (!filtrosOpen) {
+      setTempOperacion(operacion);
+      setTempSelectedTypes({ ...selectedTypes });
+      setTempRooms({ ...rooms });
+      setTempPrecio(JSON.parse(JSON.stringify(precio)));
       setTempMasFiltros({
         ...masFiltros,
         tipoAmbientes: { ...masFiltros.tipoAmbientes },
@@ -1042,10 +1072,10 @@ export default function FilterBar({ setViewMode, viewMode, mapData = [], propert
               value={searchText}
               onChange={setSearchText}
               placeholder="Dirección, barrio, calle"
-              onSubmit={(value, locationId) => pushUrl(operacion, selectedTypes, rooms, masFiltros, precio, value, locationId, locationId != null)}
+              onSubmit={(value, locationId) => pushUrl(operacion, selectedTypes, rooms, masFiltros, precio, value, locationId, locationId != null, true)}
               onKeyDown={(e) => {
                 if (e.key === 'Enter') {
-                  pushUrl(operacion, selectedTypes, rooms, masFiltros, precio, searchText, undefined, false);
+                  pushUrl(operacion, selectedTypes, rooms, masFiltros, precio, searchText, undefined, false, true);
                 }
               }}
             />

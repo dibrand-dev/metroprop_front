@@ -26,6 +26,22 @@ interface ResultsMapProps {
   mapData: MapDataItem[];
   initialLocationQuery?: string;
   initialBounds?: Bounds | null;
+  polygonParam?: string;
+}
+
+function parsePolygonParam(polygonStr?: string): google.maps.LatLngLiteral[] {
+  if (!polygonStr) return [];
+  const points: google.maps.LatLngLiteral[] = [];
+  const regex = /LatLng\(\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*\)/g;
+  let match: RegExpExecArray | null;
+  while ((match = regex.exec(polygonStr)) !== null) {
+    const lat = parseFloat(match[1]);
+    const lng = parseFloat(match[2]);
+    if (!isNaN(lat) && !isNaN(lng)) {
+      points.push({ lat, lng });
+    }
+  }
+  return points;
 }
 
 const DEFAULT_CENTER = { lat: -34.6037, lng: -58.3816 }; // Buenos Aires
@@ -34,6 +50,7 @@ const DEFAULT_ZOOM = 13;
 interface MapBehaviorProps {
   initialLocationQuery?: string;
   initialBounds?: Bounds | null;
+  skipInitialGeocode?: boolean;
   onMapReady?: (map: google.maps.Map) => void;
 }
 
@@ -53,11 +70,12 @@ function logViewportCorners(map: google.maps.Map) {
 
 }
 
-function MapBehavior({ initialLocationQuery, initialBounds, onMapReady }: MapBehaviorProps) {
+function MapBehavior({ initialLocationQuery, initialBounds, skipInitialGeocode, onMapReady }: MapBehaviorProps) {
   const map = useMap();
   const geocodingLib = useMapsLibrary('geocoding');
   const geocoder = useRef<google.maps.Geocoder | null>(null);
   const hasFittedBoundsRef = useRef(!initialBounds); // true means "skip fitting" — only fit if bounds were present on mount
+  const skipFirstGeocodeRef = useRef(!!skipInitialGeocode);
 
   useEffect(() => {
     if (!map) return;
@@ -84,6 +102,10 @@ function MapBehavior({ initialLocationQuery, initialBounds, onMapReady }: MapBeh
 
   useEffect(() => {
     if (!map || !geocoder.current || !initialLocationQuery?.trim() || initialBounds) return;
+    if (skipFirstGeocodeRef.current) {
+      skipFirstGeocodeRef.current = false;
+      return;
+    }
 
     const rawQuery = initialLocationQuery.trim();
     const query = /argentina/i.test(rawQuery) ? rawQuery : `${rawQuery}, Argentina`;
@@ -196,17 +218,64 @@ function ClusteredMarkers({ mapData, selectedId, onMarkerClick }: ClusteredMarke
   return null;
 }
 
-export default function ResultsMap({ properties, mapData, initialLocationQuery, initialBounds }: ResultsMapProps) {
+export default function ResultsMap({ properties, mapData, initialLocationQuery, initialBounds, polygonParam = '' }: ResultsMapProps) {
   const { data: locations = [] } = useLocations();
   const [selectedId, setSelectedId] = useState<number | null>(null);
   const mapRef = useRef<google.maps.Map | null>(null);
+  const [isMapReady, setIsMapReady] = useState(false);
   const [isDrawing, setIsDrawing] = useState(false);
   const [drawnPolygon, setDrawnPolygon] = useState<google.maps.Polygon | null>(null);
+  const drawnPolygonRef = useRef<google.maps.Polygon | null>(null);
+  const activePolygonParamRef = useRef<string>('');
   const drawingPoints = useRef<google.maps.LatLngLiteral[]>([]);
   const drawingOverlay = useRef<google.maps.Polyline | null>(null);
   const projectionOverlayRef = useRef<google.maps.OverlayView | null>(null);
   const drawSurfaceRef = useRef<HTMLDivElement | null>(null);
   const isPointerDownRef = useRef(false);
+
+  // Keep the drawn polygon overlay synced with URL polygonParam (handles search reset, reload, back/forward)
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!isMapReady || !map) return;
+
+    if (!polygonParam) {
+      if (drawnPolygonRef.current) {
+        drawnPolygonRef.current.setMap(null);
+        drawnPolygonRef.current = null;
+        setDrawnPolygon(null);
+      }
+      activePolygonParamRef.current = '';
+      return;
+    }
+
+    if (polygonParam === activePolygonParamRef.current && drawnPolygonRef.current) {
+      return;
+    }
+
+    const points = parsePolygonParam(polygonParam);
+    if (points.length < 3) return;
+
+    if (drawnPolygonRef.current) {
+      drawnPolygonRef.current.setMap(null);
+    }
+
+    const polygon = new google.maps.Polygon({
+      paths: points,
+      strokeColor: '#006aff',
+      strokeOpacity: 0.8,
+      strokeWeight: 2,
+      fillColor: '#006aff',
+      fillOpacity: 0.15,
+      map,
+    });
+    drawnPolygonRef.current = polygon;
+    activePolygonParamRef.current = polygonParam;
+    setDrawnPolygon(polygon);
+
+    const bounds = new google.maps.LatLngBounds();
+    points.forEach((pt) => bounds.extend(pt));
+    map.fitBounds(bounds);
+  }, [polygonParam, isMapReady]);
 
   const propertiesById = useMemo(() => {
     const acc: Record<number, CreateProperty> = {};
@@ -245,10 +314,12 @@ export default function ResultsMap({ properties, mapData, initialLocationQuery, 
     if (!bounds) return;
 
     // Clear drawn polygon if present
-    if (drawnPolygon) {
-      drawnPolygon.setMap(null);
+    if (drawnPolygonRef.current) {
+      drawnPolygonRef.current.setMap(null);
+      drawnPolygonRef.current = null;
       setDrawnPolygon(null);
     }
+    activePolygonParamRef.current = '';
 
     const northEast = bounds.getNorthEast();
     const southWest = bounds.getSouthWest();
@@ -269,17 +340,19 @@ export default function ResultsMap({ properties, mapData, initialLocationQuery, 
     window.dispatchEvent(
       new CustomEvent('results:filters-changed', { detail: { search: nextSearch } })
     );
-  }, [drawnPolygon]);
+  }, []);
 
   const startDrawing = useCallback(() => {
     if (!mapRef.current) return;
     const map = mapRef.current;
 
     // Clean up any existing polygon
-    if (drawnPolygon) {
-      drawnPolygon.setMap(null);
+    if (drawnPolygonRef.current) {
+      drawnPolygonRef.current.setMap(null);
+      drawnPolygonRef.current = null;
       setDrawnPolygon(null);
     }
+    activePolygonParamRef.current = '';
 
     setSelectedId(null);
     drawingPoints.current = [];
@@ -298,7 +371,7 @@ export default function ResultsMap({ properties, mapData, initialLocationQuery, 
     drawingOverlay.current = polyline;
 
     setIsDrawing(true);
-  }, [drawnPolygon]);
+  }, []);
 
   // Convert a client (screen) coordinate to a map LatLng using the overlay projection
   const clientToLatLng = useCallback((clientX: number, clientY: number): google.maps.LatLng | null => {
@@ -340,11 +413,21 @@ export default function ResultsMap({ properties, mapData, initialLocationQuery, 
       fillOpacity: 0.15,
       map,
     });
+    const nextPolygonParam = drawingPoints.current
+      .map(pt => `LatLng(${pt.lat.toFixed(4)},${pt.lng.toFixed(4)})`)
+      .join(',');
+    drawnPolygonRef.current = polygon;
+    activePolygonParamRef.current = nextPolygonParam;
     setDrawnPolygon(polygon);
 
     const params = new URLSearchParams(window.location.search);
+    // Clear previous bbox bounds if any so polygon takes over as the spatial filter
+    params.delete('northEastLat');
+    params.delete('northEastLng');
+    params.delete('southWestLat');
+    params.delete('southWestLng');
     params.set('page', '1');
-    params.set('polygon', drawingPoints.current.map(pt => `LatLng(${pt.lat.toFixed(4)},${pt.lng.toFixed(4)})`).join(','));
+    params.set('polygon', nextPolygonParam);
 
     const nextSearch = params.toString();
     window.history.replaceState(window.history.state, '', `/results?${nextSearch}`);
@@ -383,19 +466,47 @@ export default function ResultsMap({ properties, mapData, initialLocationQuery, 
   }, [isDrawing, finishDrawing]);
 
   const clearDrawnArea = useCallback(() => {
-    if (drawnPolygon) {
-      drawnPolygon.setMap(null);
+    if (drawnPolygonRef.current) {
+      drawnPolygonRef.current.setMap(null);
+      drawnPolygonRef.current = null;
       setDrawnPolygon(null);
     }
-    // Remove bbox params and re-fetch
+    activePolygonParamRef.current = '';
     const params = new URLSearchParams(window.location.search);
     params.delete('polygon');
+    params.set('page', '1');
+    // If there is no location text or location_id to fall back to (e.g. came from "Buscar en esta ubicación"),
+    // fall back to current map viewport bounds so results remain active.
+    if (!params.get('q')?.trim() && !params.get('location_id')?.trim() && mapRef.current) {
+      const bounds = mapRef.current.getBounds();
+      if (bounds) {
+        const northEast = bounds.getNorthEast();
+        const southWest = bounds.getSouthWest();
+        params.set('northEastLat', String(northEast.lat()));
+        params.set('northEastLng', String(northEast.lng()));
+        params.set('southWestLat', String(southWest.lat()));
+        params.set('southWestLng', String(southWest.lng()));
+      }
+    }
     const nextSearch = params.toString();
     window.history.replaceState(window.history.state, '', `/results?${nextSearch}`);
     window.dispatchEvent(
       new CustomEvent('results:filters-changed', { detail: { search: nextSearch } })
     );
-  }, [drawnPolygon]);
+  }, []);
+
+  const handleMapReady = useCallback((map: google.maps.Map) => {
+    mapRef.current = map;
+    setIsMapReady(true);
+    if (!projectionOverlayRef.current) {
+      const overlay = new google.maps.OverlayView();
+      overlay.onAdd = () => {};
+      overlay.draw = () => {};
+      overlay.onRemove = () => {};
+      overlay.setMap(map);
+      projectionOverlayRef.current = overlay;
+    }
+  }, []);
 
   return (
     <APIProvider apiKey={process.env.NEXT_PUBLIC_GOOGLE_MAPS_API_KEY ?? ''}>
@@ -411,17 +522,8 @@ export default function ResultsMap({ properties, mapData, initialLocationQuery, 
           <MapBehavior
             initialLocationQuery={initialLocationQuery}
             initialBounds={initialBounds}
-            onMapReady={(map) => {
-              mapRef.current = map;
-              if (!projectionOverlayRef.current) {
-                const overlay = new google.maps.OverlayView();
-                overlay.onAdd = () => {};
-                overlay.draw = () => {};
-                overlay.onRemove = () => {};
-                overlay.setMap(map);
-                projectionOverlayRef.current = overlay;
-              }
-            }}
+            skipInitialGeocode={!!polygonParam}
+            onMapReady={handleMapReady}
           />
           <ClusteredMarkers
             mapData={mapData}
